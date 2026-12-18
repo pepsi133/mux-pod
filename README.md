@@ -13,6 +13,10 @@ This branch (`fork-release`) holds only the tooling that builds signed MuxPod re
 | Actions | Only GitHub-owned actions and `subosito/flutter-action` at one commit SHA. Every action must be pinned to a full SHA. Default token is read-only. |
 | Environment `release` | Holds the signing secrets. Every run needs approval by the owner. Only runs from `fork-release` can use it. |
 
+The pin is set twice. The build reads the repository variable. The signing job reads the environment variable and fails if the two differ.
+
+The run fails if the tag does not point to the full commit SHA given as `commit`.
+
 Upstream workflows on `main` (`release.yml` and others) pin actions by tag, so they fail at start under the SHA-pinning policy. They cannot read the environment secrets.
 
 ## One-time setup (owner)
@@ -29,6 +33,7 @@ Upstream workflows on `main` (`release.yml` and others) pin actions by tag, so t
 3. Set the variable and the environment secrets.
    ```bash
    gh variable set UPDATE_CERT_SHA256 --body '<64 hex>'
+   gh variable set UPDATE_CERT_SHA256 --env release --body '<64 hex>'
    base64 -w0 muxpod-release.jks | gh secret set KEYSTORE_BASE64 --env release
    gh secret set KEY_ALIAS --env release --body muxpod
    gh secret set KEYSTORE_PASSWORD --env release
@@ -53,7 +58,7 @@ A tag is a name for an existing commit. Making a tag does not make a commit. The
    Do not use `git push --tags`. Tags cannot be deleted or moved here.
 3. Start the build, then approve the `release` deployment in the Actions tab.
    ```bash
-   gh workflow run fork-release.yml --ref fork-release -f tag=v0.8.0
+   gh workflow run fork-release.yml --ref fork-release -f tag=v0.8.0 -f commit=<full reviewed sha>
    ```
 4. The app updates itself from this fork's releases. It accepts only APKs signed with the fork key.
 

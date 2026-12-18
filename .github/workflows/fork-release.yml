@@ -17,6 +17,10 @@ on:
         description: "Existing tag to build, for example v0.8.0 or v0.8.0-fork.1"
         required: true
         type: string
+      commit:
+        description: "Full commit SHA that you reviewed; the tag must point to it"
+        required: true
+        type: string
       allow_non_upstream:
         description: "Allow a tag whose commit is not in upstream (own patch)"
         required: false
@@ -45,6 +49,7 @@ jobs:
       version_code: ${{ steps.ver.outputs.version_code }}
       commit: ${{ steps.ver.outputs.commit }}
       flutter_version: ${{ steps.ver.outputs.flutter_version }}
+      cert_pin: ${{ steps.pin.outputs.cert_pin }}
     steps:
       - name: Validate tag name
         env:
@@ -60,6 +65,15 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check that the tag points to the reviewed commit
+        env:
+          EXPECTED: ${{ inputs.commit }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "::error::Tag points to $actual, not to the reviewed commit $EXPECTED"; exit 1
+          fi
 
       - name: Check that the commit exists in upstream
         if: ${{ !inputs.allow_non_upstream }}
@@ -85,6 +99,12 @@ jobs:
           [ -n "$fv" ] || { echo "::error::No Flutter version in .mise.toml"; exit 1; }
           { echo "version_name=$v"; echo "version_code=$code"; echo "commit=$(git rev-parse HEAD)"; echo "flutter_version=$fv"; } >> "$GITHUB_OUTPUT"
           echo "version $v code $code commit $(git rev-parse HEAD) flutter $fv"
+
+      - name: Record the certificate pin baked into the build
+        id: pin
+        env:
+          CERT_PIN: ${{ vars.UPDATE_CERT_SHA256 }}
+        run: echo "cert_pin=$CERT_PIN" >> "$GITHUB_OUTPUT"
 
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -159,9 +179,15 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          # Inside the release environment, vars.* reads the environment variable,
+          # which overrides the repository variable of the same name.
           CERT_PIN: ${{ vars.UPDATE_CERT_SHA256 }}
+          BAKED_PIN: ${{ needs.build.outputs.cert_pin }}
         run: |
           set -euo pipefail
+          if [ "$CERT_PIN" != "$BAKED_PIN" ]; then
+            echo "::error::The pin in the build ($BAKED_PIN) differs from the release environment pin"; exit 1
+          fi
           if ! printf '%s' "$CERT_PIN" | grep -Eq '^[0-9a-f]{64}$'; then
             echo "::error::Repository variable UPDATE_CERT_SHA256 must be 64 lowercase hex characters"; exit 1
           fi
@@ -193,5 +219,6 @@ jobs:
           CODE: ${{ needs.build.outputs.version_code }}
         run: |
           gh release create "$TAG" out/app-release.apk out/app-release.apk.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG (fork build)" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG (fork build)" \
             --notes "Fork build of commit $COMMIT, versionCode $CODE. Signed with the fork release key. Provenance: gh attestation verify app-release.apk --repo $GITHUB_REPOSITORY"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
