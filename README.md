@@ -39,7 +39,7 @@ A test build proves that a commit builds before you make a `v*` tag. It needs no
 gh workflow run test-build.yml -R pepsi133/mux-pod --ref fork-release -f commit=<full sha>
 ```
 
-The artifact holds `app-release.apk` (signed with a throwaway key) and `apk-info.txt` (hash, permissions, manifest, file list). Do not install this APK for daily use: no later build can update it. For an own patch, push it to a branch of this fork and add `-f allow_non_upstream=true`.
+The artifact holds `app-release.apk` (signed with a throwaway key) and `apk-info.txt` (hash, permissions, manifest, file list). Do not install this APK for daily use: no later build can update it. For an own patch, push it to a branch of this fork and add `-f allow_non_upstream=true`. Add `-f run_checks=true` to run `flutter analyze` (only errors fail) and `flutter test` (without the tests that upstream tags `repro`) after the build. A failed check fails the run, but the artifact stays.
 
 ## One-time setup (owner)
 

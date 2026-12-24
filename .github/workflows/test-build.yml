@@ -19,6 +19,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_checks:
+        description: "Also run flutter analyze and flutter test after the build"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -35,6 +40,7 @@ jobs:
     with:
       commit: ${{ inputs.commit }}
       allow_non_upstream: ${{ inputs.allow_non_upstream }}
+      run_checks: ${{ inputs.run_checks }}
       # Placeholder pin. No certificate has this hash, so the updater of a test
       # build accepts no APK.
       cert_pin: "0000000000000000000000000000000000000000000000000000000000000000"

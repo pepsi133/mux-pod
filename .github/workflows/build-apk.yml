@@ -44,6 +44,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_checks:
+        description: "Also run flutter analyze and flutter test after the build"
+        required: false
+        type: boolean
+        default: false
     outputs:
       version_code:
         description: "Android versionCode, computed from the tag before any upstream code runs"
@@ -90,7 +95,11 @@ jobs:
           COMMIT: ${{ inputs.commit }}
           CERT_PIN: ${{ inputs.cert_pin }}
           REQUIRE_TAG: ${{ inputs.require_tag }}
+          RUN_CHECKS: ${{ inputs.run_checks }}
         run: |
+          if [ "$REQUIRE_TAG" = "true" ] && [ "$RUN_CHECKS" = "true" ]; then
+            echo "::error::run_checks is for test builds only"; exit 1
+          fi
           if [ "$REQUIRE_TAG" = "true" ] && [ -z "$TAG" ]; then
             echo "::error::A release needs a tag"; exit 1
           fi
@@ -281,6 +290,7 @@ jobs:
           head -n 12 dist/apk-info.txt
 
       - name: Upload the throwaway-signed APK
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact_name }}
@@ -288,10 +298,31 @@ jobs:
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
 
+      # Optional checks of the source, for test builds only. They run after the
+      # upload, so that the APK exists also when a check fails. A failed check
+      # fails this job and with it the whole workflow.
+      - name: Analyze the source (only errors fail)
+        if: ${{ inputs.run_checks }}
+        timeout-minutes: 10
+        run: flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+
+      # Upstream tags the tests that need a live SSH server with "repro" and
+      # leaves them out in its own CI.
+      - name: Run the unit and widget tests
+        if: ${{ !cancelled() && inputs.run_checks && steps.upload.outcome == 'success' }}
+        timeout-minutes: 20
+        run: flutter test --no-pub --exclude-tags=repro
+
   # Runs no upstream code. Checks that the APK is the app and the version that
   # the plan expects, and records its hash for the caller.
   inspect:
     needs: [plan, build]
+    # Runs after a successful build. With run_checks (test builds only), it runs
+    # also after a failed build job, so that the APK is inspected when only a
+    # check failed. If that build made no artifact, the download step fails.
+    # The plan job refuses run_checks together with require_tag, so a release
+    # never takes this second path.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.build.result == 'success' || (inputs.run_checks && needs.build.result == 'failure')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
