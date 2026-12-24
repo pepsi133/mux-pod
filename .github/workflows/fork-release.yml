@@ -156,6 +156,8 @@ jobs:
         run: |
           set -euo pipefail
           # gh saves the release as a draft, uploads the files, then publishes it.
+          # The in-app updater reads the release that GitHub marks as the latest,
+          # so each new release takes that mark.
           gh release create "$TAG" out/app-release.apk out/app-release.apk.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG (fork build)" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$TAG (fork build)" \
             --notes "Fork build of commit $COMMIT, versionCode $CODE. Signer certificate SHA-256: $PIN. The attestation proves that fork-release.yml in this repository signed this file (gh attestation verify app-release.apk --repo $GITHUB_REPOSITORY). The source commit is stated here and is not part of the attestation."
