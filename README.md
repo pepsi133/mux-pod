@@ -30,6 +30,7 @@ A push of a `v*` tag starts the workflows of the tagged upstream commit in this 
 | `build-apk.yml` | Shared build steps. It has no secrets. The other two workflows call it. |
 | `test-build.yml` | Builds a commit without a tag, a key or a release. The artifact stays for 1 day. |
 | `fork-release.yml` | Builds a reviewed tag, signs the APK in the `release` environment, and publishes the release. |
+| `helper-rebuild.yml` | Rebuilds the two helper executables that upstream commits as binaries, and compares the result with the committed files. It is evidence for the code audit. It has no secrets and makes no release. |
 
 ## Test build
 

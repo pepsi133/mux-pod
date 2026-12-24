@@ -1,0 +1,1013 @@
+# Rebuilds the bundled Herdr helper binaries from source on a GitHub runner and
+# compares them with the committed binaries in assets/herdr-caret-helper/.
+# The only purpose is evidence: does the committed binary come from the
+# committed source. The workflow uses no secret.
+#
+# Two jobs on two runners:
+# - "build" runs the upstream build. Build scripts and proc macros of the locked
+#   crates run there as the runner user, which has sudo. Third-party build code
+#   runs from the step "Install cargo-zigbuild" on. Code that the commit selects
+#   runs from the step "Build x86_64 musl helper" on. This job, its log, its
+#   summary and its artifact are untrusted. They are not evidence.
+# - "compare" runs no upstream code. It takes the committed binaries and
+#   manifest.json from the git objects of its own clean checkout. From the
+#   artifact of "build" it takes the two rebuilt files only, as data. Only the
+#   summary of "compare" carries a verdict.
+#
+# - The commit must be on a branch of upstream (moezakura/mux-pod). A commit SHA
+#   can come from any fork in the network. Both jobs check it.
+# - The build follows the upstream CI job "herdr-caret-helper" in
+#   .github/workflows/ci.yml: Rust 1.94.1 (tools/herdr-caret-helper/rust-toolchain.toml),
+#   musl targets, Zig 0.16.0 from ziglang.org, cargo-zigbuild 0.22.3 installed
+#   with --locked, "cargo build --release" for x86_64 and "cargo zigbuild --release"
+#   for aarch64. docs/herdr-caret-helper.md gives the same cargo commands. It names
+#   no Zig version and no Zig install method. Only ci.yml does.
+# - The committed binaries embed the path
+#   /home/mox/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/... in panic
+#   messages. The job therefore builds with HOME, CARGO_HOME and RUSTUP_HOME under
+#   /home/mox, so that these strings come out the same.
+# - The committed aarch64 binary carries "Linker: LLD 21.1.8" in .comment. Official
+#   Zig 0.16.0 carries LLD 21.1.0. linux-aarch64 is therefore expected to be
+#   DIFFERENT, at least in .comment. Which Zig build produced the committed file
+#   is not known.
+# - No job executes a helper binary or runs "cargo test".
+# - The log and the job summary show hashes, sizes, verdicts and checked section
+#   names only. Tool output and comparison details go into the artifacts. Any
+#   signed-in GitHub user can download the artifacts for one day.
+# - A difference between rebuilt and committed files is a result, not a failure.
+#   A build error fails the run.
+# - IDENTICAL means that the build defined by this commit produced these bytes on
+#   the build runner. It proves this only as far as the build is honest. Build-time
+#   code of the commit (build scripts and proc macros of the locked crates) can
+#   copy the committed binary from the checkout, from .git or from the network
+#   over its output. This workflow does not stop that. A build as a user without
+#   sudo, without the assets and without network would stop these three ways.
+#   That layout is not implemented here, because it is not tested.
+# - For linux-aarch64 the compare job shows such a copy: an honest rebuilt file
+#   names the LLD version of the pinned Zig, and the committed file names another.
+# - Build code can also write the summary and the log of the "build" job. The
+#   command files of the runner stay reachable under RUNNER_TEMP.
+# - The verdict does not replace reading the source. The per-region files in the
+#   artifact are for a human reader.
+# - Never let a workflow with secrets or write permission consume these artifacts.
+#   Never add a cache step to a workflow of this repository while this workflow
+#   exists: build code may be able to save cache entries with the runtime token.
+
+name: Rebuild Herdr helper and compare
+run-name: Rebuild helper at ${{ inputs.commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-hex commit SHA to rebuild the helper from
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+  UPSTREAM_URL: https://github.com/moezakura/mux-pod.git
+  HELPER_DIR: tools/herdr-caret-helper
+  ASSET_DIR: assets/herdr-caret-helper
+  # Documented by upstream (rust-toolchain.toml, docs, ci.yml). Every step that
+  # runs rustc or cargo sets RUSTUP_TOOLCHAIN to this value. It has priority over
+  # every toolchain file of the commit. The job also fails when rust-toolchain.toml
+  # names another channel, or when the commit holds another toolchain file.
+  EXPECTED_TOOLCHAIN: "1.94.1"
+  # "rustc --version" of that toolchain. The same string is in .comment of both
+  # committed binaries.
+  EXPECTED_RUSTC: "rustc 1.94.1 (e408947bf 2026-03-25)"
+  # Named by upstream in ci.yml only (comment and step "Install Zig 0.16.0").
+  ZIG_VERSION: "0.16.0"
+  # "shasum" of x86_64-linux in https://ziglang.org/download/index.json, release
+  # 0.16.0 (dated 2026-04-13, size 55478392 bytes). Read on 2026-12-24 and checked
+  # against the downloaded archive.
+  ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+  # LLD version inside the official Zig binary of the archive above (string
+  # "Linker: LLD 21.1.0"). The build job checks it. The compare job states it.
+  # The string names the LLD that linked Zig itself. A bootstrap build of Zig
+  # links with its bundled LLD, so the string also names the bundled LLD.
+  ZIG_LLD_VERSION: "21.1.0"
+  CARGO_ZIGBUILD_VERSION: "0.22.3"
+  # Home directory of the upstream author's build, taken from the strings of the
+  # committed binaries.
+  AUTHOR_HOME: /home/mox
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Runs upstream build code. Nothing from this job is evidence on its own.
+  build:
+    name: Rebuild (runs upstream build code)
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      # rustup must not install a toolchain on its own while a later step runs.
+      RUSTUP_AUTO_INSTALL: "0"
+    outputs:
+      # Written before any upstream code runs. "compare" accepts digits only.
+      attempt: ${{ steps.input.outputs.attempt }}
+
+    steps:
+      - name: Validate the commit input
+        id: input
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Input 'commit' must be a full 40-hex lowercase SHA."
+            exit 1
+          fi
+          {
+            echo "commit=$COMMIT"
+            echo "attempt=$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.input.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the checkout and the origin of the commit, prepare the output directory
+        env:
+          COMMIT: ${{ steps.input.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [[ "$head_sha" != "$COMMIT" ]]; then
+            echo "::error::Checked out commit differs from the requested commit."
+            exit 1
+          fi
+          # Same check as in build-apk.yml. It runs before any code of the commit.
+          git fetch --no-tags --quiet "$UPSTREAM_URL" '+refs/heads/*:refs/remotes/upstream/*'
+          branches="$(git branch -r --list 'upstream/*' --contains "$COMMIT")"
+          if [[ -z "$branches" ]]; then
+            echo "::error::Commit $COMMIT is not on any upstream branch."
+            exit 1
+          fi
+          echo "Commit $COMMIT is on $(wc -l <<< "$branches") upstream branches. The compare job names them."
+          for f in "$HELPER_DIR/Cargo.toml" "$HELPER_DIR/Cargo.lock" \
+            "$HELPER_DIR/rust-toolchain.toml" "$ASSET_DIR/manifest.json" \
+            "$ASSET_DIR/linux-x86_64/herdr-caret-helper" \
+            "$ASSET_DIR/linux-aarch64/herdr-caret-helper"; do
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Required file is missing at this commit: $f"
+              exit 1
+            fi
+          done
+          # cargo and rustup walk up the real directories. A link in the helper path
+          # would move them to parents that this workflow does not check.
+          if [[ -L tools || -L "$HELPER_DIR" ]]; then
+            echo "::error::The helper path holds a symbolic link at this commit."
+            exit 1
+          fi
+          # rustup prefers a legacy file "rust-toolchain" and finds toolchain files in
+          # parent directories. The documented build has one file only.
+          for f in "$HELPER_DIR/rust-toolchain" tools/rust-toolchain tools/rust-toolchain.toml \
+            rust-toolchain rust-toolchain.toml; do
+            if [[ -e "$f" || -L "$f" ]]; then
+              echo "::error::The commit holds a toolchain file outside the documented one: $f"
+              exit 1
+            fi
+          done
+          # A target directory in the commit could make cargo skip the compile.
+          if [[ -e "$HELPER_DIR/target" || -n "$(git ls-files -- "$HELPER_DIR/target")" ]]; then
+            echo "::error::The commit contains a target directory for the helper."
+            exit 1
+          fi
+          # A Cargo configuration file in the commit can change the build. It is
+          # part of the build that the commit defines, so it is recorded, not refused.
+          # Any entry named .cargo counts, at any depth.
+          cargo_config="no"
+          if [[ -n "$(find . -path ./.git -prune -o -name .cargo -print -quit)" ]]; then cargo_config="yes"; fi
+          out="$RUNNER_TEMP/helper-rebuild"
+          mkdir -p "$out/logs"
+          {
+            echo "commit: $COMMIT"
+            echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "kernel: $(uname -srm)"
+            echo "cc: $(cc --version | head -n 1)"
+            echo "ld: $(ld --version | head -n 1)"
+            echo "cargo configuration files in the commit: $cargo_config"
+          } > "$out/build-env.txt"
+          echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          echo "cargo configuration files in the commit: $cargo_config"
+
+      - name: Create the author's home layout
+        run: |
+          set -euo pipefail
+          rustup_bin="$(command -v rustup || true)"
+          if [[ -z "$rustup_bin" ]]; then
+            echo "::error::rustup is not on PATH on this runner image."
+            exit 1
+          fi
+          rustup_bin="$(readlink -f "$rustup_bin")"
+          sudo mkdir -p "$AUTHOR_HOME"
+          sudo chown "$(id -u):$(id -g)" "$AUTHOR_HOME"
+          mkdir -p "$AUTHOR_HOME/.cargo/bin" "$AUTHOR_HOME/.rustup" "$AUTHOR_HOME/.cache"
+          # rustup decides by its file name whether it acts as rustup, cargo or rustc.
+          # The directory is not added to GITHUB_PATH: build code can write to it.
+          # Each step that needs the proxies puts it on its own PATH.
+          for proxy in rustup cargo rustc rustdoc; do
+            ln -sf "$rustup_bin" "$AUTHOR_HOME/.cargo/bin/$proxy"
+          done
+
+      - name: Install the pinned Rust toolchain with rustup
+        env:
+          HOME: ${{ env.AUTHOR_HOME }}
+          CARGO_HOME: ${{ env.AUTHOR_HOME }}/.cargo
+          RUSTUP_HOME: ${{ env.AUTHOR_HOME }}/.rustup
+          RUSTUP_TOOLCHAIN: ${{ env.EXPECTED_TOOLCHAIN }}
+          XDG_CACHE_HOME: ${{ env.AUTHOR_HOME }}/.cache
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          out="$RUNNER_TEMP/helper-rebuild"
+          log="$out/logs/rustup.log"
+          # A statement about the file in the commit. The sed reads one line shape
+          # only. The toolchain in use does not depend on it: see RUSTUP_TOOLCHAIN.
+          channel="$(sed -n 's/^channel = "\([^"]*\)"[[:space:]]*$/\1/p' "$HELPER_DIR/rust-toolchain.toml")"
+          if [[ ! "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::rust-toolchain.toml does not pin a plain x.y.z channel."
+            exit 1
+          fi
+          if [[ "$channel" != "$EXPECTED_TOOLCHAIN" ]]; then
+            echo "::error::rust-toolchain.toml pins a toolchain other than the documented one."
+            exit 1
+          fi
+          if ! {
+            rustup toolchain install "$channel" --profile minimal --no-self-update &&
+              rustup default "$channel" &&
+              rustup target add --toolchain "$channel" \
+                x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          } > "$log" 2>&1; then
+            echo "::error::Toolchain installation failed. The log is in the artifact."
+            exit 1
+          fi
+          # Check the compiler that RUSTUP_TOOLCHAIN selects. The commands run outside
+          # the checkout, so that no file of the commit takes part. stderr goes to
+          # the log file.
+          actual="$(cd "$RUNNER_TEMP" && rustc --version 2>> "$log" || true)"
+          if [[ "$actual" != "$EXPECTED_RUSTC" ]]; then
+            echo "::error::The installed toolchain is not the documented compiler."
+            exit 1
+          fi
+          {
+            echo "rustup: $(rustup --version 2>> "$log" | head -n 1)"
+            echo "rustc: $(cd "$RUNNER_TEMP" && rustc --version --verbose 2>> "$log" | tr '\n' ';')"
+            echo "cargo: $(cd "$RUNNER_TEMP" && cargo --version 2>> "$log")"
+          } >> "$out/build-env.txt"
+
+      - name: Install Zig (sha256 pinned)
+        env:
+          HOME: ${{ env.AUTHOR_HOME }}
+          XDG_CACHE_HOME: ${{ env.AUTHOR_HOME }}/.cache
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/helper-rebuild"
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          name="zig-x86_64-linux-$ZIG_VERSION"
+          if ! curl -fsSL --retry 3 --max-time 300 \
+            "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz" \
+            -o "$archive" 2> "$out/logs/zig-download.log"; then
+            echo "::error::Zig download failed. The log is in the artifact."
+            exit 1
+          fi
+          if ! echo "$ZIG_SHA256  $archive" | sha256sum --check --status -; then
+            echo "::error::Zig archive sha256 does not match the pinned value."
+            exit 1
+          fi
+          sudo tar -C /opt -xf "$archive"
+          sudo ln -sf "/opt/$name/zig" /usr/local/bin/zig
+          # The compare job states which LLD version official Zig holds. Check the
+          # statement here, before the first cargo command runs.
+          if ! LC_ALL=C grep -a -q -F "Linker: LLD $ZIG_LLD_VERSION" "/opt/$name/zig"; then
+            echo "::error::The Zig binary does not hold the LLD version that this workflow states."
+            exit 1
+          fi
+          {
+            echo "zig: $(zig version)"
+            echo "zig binary holds the string: Linker: LLD $ZIG_LLD_VERSION"
+          } >> "$out/build-env.txt"
+          echo "Zig $ZIG_VERSION holds the string: Linker: LLD $ZIG_LLD_VERSION"
+
+      # From here on third-party build code runs. Each step keeps the GITHUB_*
+      # command files out of the environment of cargo and stops workflow commands
+      # while cargo runs. This stops accidents. It does not stop code that means
+      # to forge the log or the summary of this job: the files stay reachable under
+      # RUNNER_TEMP, and the runner user has sudo.
+      # This step runs outside the checkout, so that no toolchain file and no Cargo
+      # configuration of the commit applies to the installation.
+      - name: Install cargo-zigbuild (pinned, --locked)
+        working-directory: ${{ runner.temp }}
+        env:
+          HOME: ${{ env.AUTHOR_HOME }}
+          CARGO_HOME: ${{ env.AUTHOR_HOME }}/.cargo
+          RUSTUP_HOME: ${{ env.AUTHOR_HOME }}/.rustup
+          RUSTUP_TOOLCHAIN: ${{ env.EXPECTED_TOOLCHAIN }}
+          XDG_CACHE_HOME: ${{ env.AUTHOR_HOME }}/.cache
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          out="$RUNNER_TEMP/helper-rebuild"
+          stop="$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop"
+          rc=0
+          env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
+            cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked \
+            > "$out/logs/cargo-zigbuild-install.log" 2>&1 || rc=$?
+          version="$(env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
+            cargo zigbuild --version 2>/dev/null | head -n 1 || true)"
+          echo "::$stop::"
+          if [[ "$rc" != 0 ]]; then
+            echo "::error::cargo-zigbuild installation failed. The log is in the artifact."
+            exit 1
+          fi
+          echo "cargo-zigbuild: $version" >> "$out/build-env.txt"
+
+      - name: Build x86_64 musl helper
+        working-directory: tools/herdr-caret-helper
+        env:
+          HOME: ${{ env.AUTHOR_HOME }}
+          CARGO_HOME: ${{ env.AUTHOR_HOME }}/.cargo
+          RUSTUP_HOME: ${{ env.AUTHOR_HOME }}/.rustup
+          RUSTUP_TOOLCHAIN: ${{ env.EXPECTED_TOOLCHAIN }}
+          XDG_CACHE_HOME: ${{ env.AUTHOR_HOME }}/.cache
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          out="$RUNNER_TEMP/helper-rebuild"
+          stop="$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop"
+          rc=0
+          env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
+            cargo build --release --target x86_64-unknown-linux-musl \
+            > "$out/logs/build-x86_64.log" 2>&1 || rc=$?
+          echo "::$stop::"
+          if [[ "$rc" != 0 ]]; then
+            echo "::error::x86_64 build failed. The log is in the artifact."
+            exit 1
+          fi
+
+      - name: Build aarch64 musl helper
+        working-directory: tools/herdr-caret-helper
+        env:
+          HOME: ${{ env.AUTHOR_HOME }}
+          CARGO_HOME: ${{ env.AUTHOR_HOME }}/.cargo
+          RUSTUP_HOME: ${{ env.AUTHOR_HOME }}/.rustup
+          RUSTUP_TOOLCHAIN: ${{ env.EXPECTED_TOOLCHAIN }}
+          XDG_CACHE_HOME: ${{ env.AUTHOR_HOME }}/.cache
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          out="$RUNNER_TEMP/helper-rebuild"
+          stop="$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop"
+          rc=0
+          env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
+            cargo zigbuild --release --target aarch64-unknown-linux-musl \
+            > "$out/logs/build-aarch64.log" 2>&1 || rc=$?
+          echo "::$stop::"
+          if [[ "$rc" != 0 ]]; then
+            echo "::error::aarch64 build failed. The log is in the artifact."
+            exit 1
+          fi
+
+      # The two builds run without --locked. The reason is fidelity: the workflow
+      # keeps the exact commands that upstream documents. This check
+      # therefore comes after the build. With a stale Cargo.lock, build code of
+      # crates outside the lock file has already run when this step fails. Accepted.
+      - name: Check that the build used the committed lock file and collect the output
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/helper-rebuild"
+          if [[ -n "$(git status --porcelain -- "$HELPER_DIR/Cargo.lock")" ]]; then
+            echo "::error::The build changed Cargo.lock, so it did not use the committed dependency set."
+            exit 1
+          fi
+          for id in linux-x86_64 linux-aarch64; do
+            case "$id" in
+              linux-x86_64) triple=x86_64-unknown-linux-musl ;;
+              *) triple=aarch64-unknown-linux-musl ;;
+            esac
+            src="$HELPER_DIR/target/$triple/release/herdr-caret-helper"
+            if [[ ! -f "$src" || -L "$src" ]]; then
+              echo "::error::Build output for $triple is missing."
+              exit 1
+            fi
+            mkdir -p "$out/rebuilt/$id"
+            # Mode 0644: the copies in the artifact are data, not programs.
+            install -m 0644 "$src" "$out/rebuilt/$id/herdr-caret-helper"
+          done
+
+      # The run attempt is part of the name, so that a new attempt can upload again.
+      - name: Upload the rebuilt binaries and the build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: herdr-helper-build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/helper-rebuild
+          if-no-files-found: warn
+          retention-days: 1
+
+  # Runs no upstream code. Reads the committed and the rebuilt files as data.
+  compare:
+    name: Compare (runs no upstream code)
+    needs: build
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Validate the inputs
+        id: input
+        env:
+          COMMIT: ${{ inputs.commit }}
+          BUILD_ATTEMPT: ${{ needs.build.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Input 'commit' must be a full 40-hex lowercase SHA."
+            exit 1
+          fi
+          # This value comes from the build job. It only selects the artifact.
+          if [[ ! "$BUILD_ATTEMPT" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            echo "::error::The build job gave no valid run attempt number."
+            exit 1
+          fi
+          {
+            echo "commit=$COMMIT"
+            echo "build_attempt=$BUILD_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the requested commit (clean, no build runs here)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.input.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A commit SHA can come from any fork in the network. Evidence about upstream
+      # needs a commit that is on an upstream branch. Same check as in build-apk.yml.
+      - name: Check where the commit comes from
+        id: origin
+        env:
+          COMMIT: ${{ steps.input.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [[ "$head_sha" != "$COMMIT" ]]; then
+            echo "::error::Checked out commit differs from the requested commit."
+            exit 1
+          fi
+          git fetch --no-tags --quiet "$UPSTREAM_URL" '+refs/heads/*:refs/remotes/upstream/*'
+          mapfile -t refs < <(git branch -r --list 'upstream/*' --contains "$COMMIT" --format='%(refname)')
+          # Branch names are third-party text. A name outside a small character set
+          # is counted, not printed. At most 10 names are printed.
+          re_branch='^upstream/[A-Za-z0-9._/-]{1,80}$'
+          count=0
+          shown=()
+          for ref in "${refs[@]}"; do
+            name="${ref#refs/remotes/}"
+            if [[ "$ref" == "$name" || "$name" == upstream/HEAD ]]; then continue; fi
+            count=$((count + 1))
+            if [[ "$name" =~ $re_branch && "${#shown[@]}" -lt 10 ]]; then shown+=("$name"); fi
+          done
+          if [[ "$count" == 0 ]]; then
+            echo "::error::Commit $COMMIT is not on any upstream branch."
+            exit 1
+          fi
+          echo "Commit $COMMIT is on $count upstream branches. Printed names: ${shown[*]:-none}"
+          {
+            echo "count=$count"
+            echo "branches=${shown[*]:-}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Take the committed files from the git objects
+        id: committed
+        env:
+          COMMIT: ${{ steps.input.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [[ "$head_sha" != "$COMMIT" ]]; then
+            echo "::error::Checked out commit differs from the requested commit."
+            exit 1
+          fi
+          out="$RUNNER_TEMP/helper-compare"
+          mkdir -p "$out/logs" "$out/committed"
+          files=(manifest.json linux-x86_64/herdr-caret-helper linux-aarch64/herdr-caret-helper)
+          re_blob='^100(644|755) blob [0-9a-f]{40,64}$'
+          worktree_equal="yes"
+          for rel in "${files[@]}"; do
+            path="$ASSET_DIR/$rel"
+            entry="$(git ls-tree "$COMMIT" -- "$path" | cut -f 1)"
+            if [[ ! "$entry" =~ $re_blob ]]; then
+              echo "::error::Required file is missing at this commit or is not a regular file: $path"
+              exit 1
+            fi
+            mkdir -p "$(dirname "$out/committed/$rel")"
+            # Mode 0644: the copies are data, not programs.
+            git cat-file blob "$COMMIT:$path" > "$out/committed/$rel"
+            chmod 0644 "$out/committed/$rel"
+            # The app build packs the checked-out file. It must equal the git object.
+            if ! cmp -s "$path" "$out/committed/$rel"; then worktree_equal="no"; fi
+          done
+          (cd "$out/committed" && sha256sum "${files[@]}") > "$out/committed.sha256"
+          asset_files="$(git ls-tree -r -z --name-only "$COMMIT" -- "$ASSET_DIR/" | tr -cd '\0' | wc -c)"
+          # cargo reads .cargo/config.toml in every parent of its real working
+          # directory and follows links. The helper path must be real directories.
+          re_tree='^040000 tree [0-9a-f]{40,64}$'
+          for d in tools "$HELPER_DIR"; do
+            entry="$(git ls-tree "$COMMIT" -- "$d" | cut -f 1)"
+            if [[ ! "$entry" =~ $re_tree ]]; then
+              echo "::error::Not a directory at this commit: $d"
+              exit 1
+            fi
+          done
+          # Any tree entry named .cargo counts, at any depth: file, link or directory.
+          git ls-tree -r -z --name-only "$COMMIT" > "$RUNNER_TEMP/tree-paths.bin"
+          cargo_config="no"
+          if grep -z -q -E '(^|/)\.cargo(/|$)' "$RUNNER_TEMP/tree-paths.bin"; then cargo_config="yes"; fi
+          {
+            echo "worktree_equal=$worktree_equal"
+            echo "asset_files=$asset_files"
+            echo "cargo_config=$cargo_config"
+          } >> "$GITHUB_OUTPUT"
+
+      # The pinned action that build-apk.yml uses. For an artifact of the same run
+      # it needs no token permission.
+      - name: Download the artifact of the build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: herdr-helper-build-${{ steps.input.outputs.build_attempt }}
+          path: ${{ runner.temp }}/build-artifact
+
+      - name: Take the rebuilt files from the artifact
+        env:
+          MAX_BINARY_BYTES: "67108864"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/helper-compare"
+          in="$(readlink -f "$RUNNER_TEMP")/build-artifact"
+          for id in linux-x86_64 linux-aarch64; do
+            src="$in/rebuilt/$id/herdr-caret-helper"
+            # The artifact is untrusted. Accept a plain file at the exact path only.
+            if [[ ! -f "$src" || -L "$src" || "$(readlink -f "$src")" != "$src" ]]; then
+              echo "::error::The build artifact holds no rebuilt file for $id."
+              exit 1
+            fi
+            size="$(stat -c %s "$src")"
+            if (( size < 1 || size > MAX_BINARY_BYTES )); then
+              echo "::error::The rebuilt file for $id has an implausible size."
+              exit 1
+            fi
+            mkdir -p "$out/rebuilt/$id"
+            # Mode 0644: the copies are data, not programs.
+            install -m 0644 "$src" "$out/rebuilt/$id/herdr-caret-helper"
+          done
+
+      # The verdict comes from cmp and sha256sum. The step writes the summary
+      # before any binutils tool reads the files (next step). Three tools read
+      # third-party data before the summary: the artifact download, jq and the
+      # Python script of this step.
+      - name: Compare rebuilt and committed binaries
+        env:
+          COMMIT: ${{ steps.input.outputs.commit }}
+          UPSTREAM_COUNT: ${{ steps.origin.outputs.count }}
+          UPSTREAM_BRANCHES: ${{ steps.origin.outputs.branches }}
+          WORKTREE_EQUAL: ${{ steps.committed.outputs.worktree_equal }}
+          ASSET_FILES: ${{ steps.committed.outputs.asset_files }}
+          CARGO_CONFIG: ${{ steps.committed.outputs.cargo_config }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/helper-compare"
+          summary="$out/summary.md"
+          manifest="$out/committed/manifest.json"
+
+          if ! (cd "$out/committed" && sha256sum --check --status "$out/committed.sha256"); then
+            echo "::error::The copies of the committed files changed after this job took them from git."
+            exit 1
+          fi
+
+          # Compares two ELF64 files region by region. Regions: the ELF header, the
+          # two header tables, each section, and all bytes outside of them. The
+          # files are read as data only. Section names are third-party text: a name
+          # that does not start with a dot, or that holds a character outside a small
+          # set, never leaves this script. The script limits the section count and
+          # the bytes that it hashes, so that a crafted file cannot stall the step.
+          cat > "$RUNNER_TEMP/elf_regions.py" <<'PY'
+          import hashlib
+          import re
+          import struct
+          import sys
+
+          NAME_OK = re.compile(r"\.[A-Za-z0-9._-]{1,39}")
+          NUMBER = rb"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}"
+          VERSION = re.compile(rb"(?<![^\0])(Linker: LLD |clang version )" + NUMBER + rb"(?=\0)")
+          LLD = re.compile(rb"(?<![^\0])Linker: LLD (" + NUMBER + rb")\0")
+          MAX_LABELS = 40
+          MAX_SECTIONS = 4096
+
+
+          def parse(path):
+              data = open(path, "rb").read()
+              if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+                  raise ValueError("not a little-endian ELF64 file")
+              phoff, shoff = struct.unpack_from("<QQ", data, 0x20)
+              phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from("<5H", data, 0x36)
+              if (phnum and phentsize != 56) or (shnum and shentsize != 64):
+                  raise ValueError("unexpected header entry size")
+              if phoff + phnum * 56 > len(data) or shoff + shnum * 64 > len(data):
+                  raise ValueError("header table outside the file")
+              if shnum and shstrndx >= shnum:
+                  raise ValueError("section name table index out of range")
+              if shnum > MAX_SECTIONS:
+                  raise ValueError("too many sections")
+
+              covered = bytearray(len(data))
+              regions = {}
+              seen = {}
+              budget = [4 * len(data) + 65536]
+
+              def take(label, off, size, nobits=False):
+                  chunk = b"" if nobits else data[off:off + size]
+                  budget[0] -= len(chunk)
+                  if budget[0] < 0:
+                      raise ValueError("sections overlap too much")
+                  covered[off:off + len(chunk)] = b"\x01" * len(chunk)
+                  # No section name holds "#" (NAME_OK), so a numbered key cannot collide.
+                  seen[label] = n = seen.get(label, 0) + 1
+                  key = label if n == 1 else "%s#%d" % (label, n)
+                  regions[key] = (size, hashlib.sha256(chunk).hexdigest())
+                  return chunk
+
+              take("(ELF-header)", 0, 64)
+              take("(program-headers)", phoff, phnum * 56)
+              take("(section-headers)", shoff, shnum * 64)
+
+              heads = [struct.unpack_from("<IIQQQQ", data, shoff + i * 64) for i in range(shnum)]
+              names = b""
+              if shnum:
+                  names = data[heads[shstrndx][4]:heads[shstrndx][4] + heads[shstrndx][5]]
+              comment = None
+              for name, typ, _flags, _addr, off, size in heads:
+                  end = names.find(b"\0", name)
+                  raw = names[name:end].decode("ascii", "replace") if 0 <= name < end else ""
+                  if typ == 0 and not raw:
+                      label = "(null)"
+                  elif NAME_OK.fullmatch(raw):
+                      label = raw
+                  else:
+                      label = "(odd-name)"
+                  chunk = take(label, off, size, nobits=(typ == 8))
+                  if raw == ".comment" and comment is None:
+                      comment = chunk
+
+              rest = bytes(b for b, c in zip(data, covered) if not c)
+              regions["(outside-sections)"] = (len(rest), hashlib.sha256(rest).hexdigest())
+
+              # Static: no PT_INTERP segment and no DT_NEEDED entry.
+              dynamic = False
+              for i in range(phnum):
+                  p_type, _flags, p_off, _vaddr, _paddr, p_filesz = struct.unpack_from(
+                      "<IIQQQQ", data, phoff + i * 56
+                  )
+                  if p_type == 3:
+                      dynamic = True
+                  if p_type == 2:
+                      dyn = data[p_off:p_off + p_filesz]
+                      for j in range(0, len(dyn) - 15, 16):
+                          tag = struct.unpack_from("<q", dyn, j)[0]
+                          if tag == 0:
+                              break
+                          if tag == 1:
+                              dynamic = True
+
+              found = LLD.search(comment or b"")
+              return {
+                  "regions": regions,
+                  "comment": comment or b"",
+                  "lld": found.group(1).decode("ascii") if found else "none",
+                  "static": "no" if dynamic else "yes",
+              }
+
+
+          def safe(path):
+              try:
+                  return parse(path)
+              except Exception as exc:  # hostile or broken input is a result, not a crash
+                  sys.stderr.write("cannot parse %s: %r\n" % (path, exc))
+                  return None
+
+
+          a = safe(sys.argv[1])
+          b = safe(sys.argv[2])
+          labels = []
+          differing = []
+          kind = "unavailable"
+          if a and b:
+              ra, rb = a["regions"], b["regions"]
+              labels = sorted(set(ra) | set(rb))
+              differing = [x for x in labels if ra.get(x) != rb.get(x)]
+              if not differing:
+                  kind = "none"
+              elif differing == [".comment"] and VERSION.sub(rb"\1N", a["comment"]) == VERSION.sub(
+                  rb"\1N", b["comment"]
+              ):
+                  # Every other region is equal, and .comment is equal after the
+                  # version numbers of the LLD and clang strings are masked.
+                  kind = "version-numbers"
+              else:
+                  kind = "other"
+              with open(sys.argv[3], "w") as fh:
+                  fh.write("region  size_committed  size_rebuilt  content\n")
+                  for x in labels:
+                      sa, sb = ra.get(x), rb.get(x)
+                      if sa is None or sb is None:
+                          state = "only in " + ("rebuilt" if sa is None else "committed")
+                      else:
+                          state = "identical" if sa == sb else "DIFFERENT"
+                      fh.write("%s %s %s %s\n" % (x, sa[0] if sa else "-", sb[0] if sb else "-", state))
+
+          with open(sys.argv[4], "w") as fh:
+              fh.write("regions %d %d\n" % (len(labels), len(differing)))
+              fh.write("kind %s\n" % kind)
+              fh.write("lld %s %s\n" % (a["lld"] if a else "unknown", b["lld"] if b else "unknown"))
+              fh.write("static %s %s\n" % (a["static"] if a else "unknown", b["static"] if b else "unknown"))
+              fh.write("labels %s\n" % " ".join(differing[:MAX_LABELS]))
+          PY
+
+          # Reads the facts file of elf_regions.py. Accepts fixed words, numbers and
+          # checked region names only, so that no file content reaches the log raw.
+          # The result variables change only when every line passes.
+          read_facts() {
+            local f="$1" k1 k2 k3 k4 k5 total diff kind labels lc lr sc sr
+            local re_kind='^(none|version-numbers|other|unavailable)$'
+            local re_lld='^(none|unknown|[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})$'
+            local re_static='^(yes|no|unknown)$'
+            local re_labels='^[A-Za-z0-9._#() -]*$'
+            s_total=0; s_diff=0; s_kind=unavailable; s_labels=""
+            lld_c=unknown; lld_r=unknown; static_c=unknown; static_r=unknown
+            [[ -f "$f" && ! -L "$f" ]] || return 1
+            {
+              read -r k1 total diff && read -r k2 kind && read -r k3 lc lr &&
+                read -r k4 sc sr && read -r k5 labels
+            } < "$f" || return 1
+            [[ "$k1 $k2 $k3 $k4 $k5" == "regions kind lld static labels" ]] || return 1
+            [[ "$total" =~ ^[0-9]{1,5}$ && "$diff" =~ ^[0-9]{1,5}$ ]] || return 1
+            [[ "$kind" =~ $re_kind && "$labels" =~ $re_labels ]] || return 1
+            [[ "$lc" =~ $re_lld && "$lr" =~ $re_lld ]] || return 1
+            [[ "$sc" =~ $re_static && "$sr" =~ $re_static ]] || return 1
+            s_total="$total"; s_diff="$diff"; s_kind="$kind"; s_labels="$labels"
+            lld_c="$lc"; lld_r="$lr"; static_c="$sc"; static_r="$sr"
+          }
+
+          # Selects the manifest entry the way the app does (selectFor in
+          # lib/services/herdr/caret/herdr_caret_helper_manifest.dart): the first
+          # entry whose os and arch match. Prints "match" when that entry names the
+          # expected asset path and the sha256 and size of the committed file.
+          # A size written as a float gives MISMATCH with jq 1.8.2. The app rejects
+          # such a manifest. jq 1.7.1 on the runner may print the number another way.
+          manifest_entry_state() {
+            # shellcheck disable=SC2016
+            jq -r --arg arch "$1" --arg asset "$2" --arg sha "$3" --arg size "$4" '
+              def norm: if type == "string" then (gsub("^\\s+|\\s+$"; "") | ascii_downcase) else "" end;
+              def narch: norm | if . == "amd64" then "x86_64" elif . == "arm64" then "aarch64" else . end;
+              [.platforms[] | select(type == "object")
+                | select((.os | norm) == "linux" and (.arch | narch) == $arch)][0]
+              | if type == "object" and .asset == $asset
+                   and (.sha256 | type) == "string" and (.sha256 | ascii_downcase) == $sha
+                   and (.size | type) == "number" and (.size | tostring) == $size
+                then "match" else "MISMATCH" end' "$manifest" 2>/dev/null || true
+          }
+
+          # The whole manifest must have the known shape: two entries, these ids,
+          # these asset paths. A decoy entry in front of the real ones changes it.
+          expected_shape='[1,"herdr-caret-helper",[["linux-x86_64","linux","x86_64","assets/herdr-caret-helper/linux-x86_64/herdr-caret-helper"],["linux-aarch64","linux","aarch64","assets/herdr-caret-helper/linux-aarch64/herdr-caret-helper"]]]'
+          manifest_shape="$(jq -c '[.version, .helperName, (.platforms | map([.id, .os, .arch, .asset]))]' "$manifest" 2>/dev/null || true)"
+          if [[ "$manifest_shape" == "$expected_shape" ]]; then shape_state="expected"; else shape_state="UNEXPECTED"; fi
+
+          # Checked values from the step "Check where the commit comes from".
+          re_count='^[0-9]{1,5}$'
+          re_branches='^[A-Za-z0-9._/ -]*$'
+          if [[ ! "$UPSTREAM_COUNT" =~ $re_count || ! "$UPSTREAM_BRANCHES" =~ $re_branches ]]; then
+            echo "::error::The origin check gave no valid result."
+            exit 1
+          fi
+          branches_md=""
+          for b in $UPSTREAM_BRANCHES; do branches_md="${branches_md:+$branches_md, }\`$b\`"; done
+
+          {
+            echo "## Rebuild Herdr helper and compare"
+            echo
+            echo "**Only this summary, from the job Compare, carries a verdict.** Untrusted build code can write the summary and the log of the job Rebuild. They are not evidence."
+            echo
+            echo "Commit: $COMMIT. Upstream branches that contain it: $UPSTREAM_COUNT. Names: ${branches_md:-none printed}."
+            echo
+            echo "| Target | Verdict | What differs | Committed sha256 | Committed size | Rebuilt sha256 | Rebuilt size | Rebuilt file is static | manifest.json vs committed |"
+            echo "|---|---|---|---|---|---|---|---|---|"
+          } > "$summary"
+
+          aarch64_lld_c=unknown
+          aarch64_lld_r=unknown
+          aarch64_verdict=unknown
+          aarch64_kind=unavailable
+          for id in linux-x86_64 linux-aarch64; do
+            committed="$out/committed/$id/herdr-caret-helper"
+            rebuilt="$out/rebuilt/$id/herdr-caret-helper"
+            dir="$out/comparison/$id"
+            mkdir -p "$dir"
+
+            committed_sha="$(sha256sum "$committed" | cut -d ' ' -f 1)"
+            rebuilt_sha="$(sha256sum "$rebuilt" | cut -d ' ' -f 1)"
+            committed_size="$(stat -c %s "$committed")"
+            rebuilt_size="$(stat -c %s "$rebuilt")"
+
+            # "match" needs both: the expected shape of the whole manifest, and the
+            # entry that the app selects must describe the committed file.
+            manifest_state="MISMATCH"
+            entry_state="$(manifest_entry_state "${id#linux-}" "$ASSET_DIR/$id/herdr-caret-helper" "$committed_sha" "$committed_size")"
+            if [[ "$shape_state" == expected && "$entry_state" == match ]]; then manifest_state="match"; fi
+
+            # IDENTICAL needs all three: cmp, equal sha256, equal size.
+            if cmp -s "$committed" "$rebuilt" &&
+              [[ "$committed_sha" == "$rebuilt_sha" && "$committed_size" == "$rebuilt_size" ]]; then
+              verdict="IDENTICAL"
+            else
+              verdict="DIFFERENT"
+            fi
+
+            timeout 120 python3 -I "$RUNNER_TEMP/elf_regions.py" "$committed" "$rebuilt" \
+              "$dir/regions.txt" "$dir/regions.facts" > "$dir/regions.log" 2>&1 || true
+            # On any unexpected content the values stay at "unavailable" and "unknown".
+            read_facts "$dir/regions.facts" || true
+
+            if [[ "$verdict" == IDENTICAL ]]; then
+              detail="-"
+            else
+              case "$s_kind" in
+                version-numbers)
+                  detail="only the version numbers of the LLD and clang strings in .comment" ;;
+                other)
+                  # Region names are third-party text. Each one goes into a code span.
+                  labels_md=""
+                  for l in $s_labels; do labels_md="${labels_md:+$labels_md, }\`$l\`"; done
+                  detail="$s_diff of $s_total regions: $labels_md"
+                  if (( s_diff > 40 )); then detail="$detail and more"; fi ;;
+                none)
+                  detail="the region comparison found no region (see cmp-summary.txt in the artifact)" ;;
+                *)
+                  detail="region comparison unavailable (see regions.log in the artifact)" ;;
+              esac
+            fi
+            if [[ "$id" == linux-aarch64 ]]; then
+              aarch64_lld_c="$lld_c"
+              aarch64_lld_r="$lld_r"
+              aarch64_verdict="$verdict"
+              aarch64_kind="$s_kind"
+            fi
+
+            echo "$id: $verdict"
+            echo "  what differs: $detail"
+            echo "  committed sha256=$committed_sha size=$committed_size static=$static_c manifest=$manifest_state"
+            echo "  rebuilt   sha256=$rebuilt_sha size=$rebuilt_size static=$static_r"
+            echo "| $id | **$verdict** | $detail | $committed_sha | $committed_size | $rebuilt_sha | $rebuilt_size | $static_r | $manifest_state |" >> "$summary"
+          done
+
+          case "$aarch64_lld_c" in
+            unknown)
+              lld_note="The LLD version in .comment of the committed linux-aarch64 file could not be read." ;;
+            none)
+              lld_note="The committed linux-aarch64 file names no LLD version in .comment." ;;
+            "$ZIG_LLD_VERSION")
+              lld_note="The committed linux-aarch64 file names LLD $aarch64_lld_c in .comment. Official Zig $ZIG_VERSION holds the same version." ;;
+            *)
+              lld_note="The committed linux-aarch64 file names LLD $aarch64_lld_c in .comment. Official Zig $ZIG_VERSION holds LLD $ZIG_LLD_VERSION. The committed file names another LLD version than official Zig $ZIG_VERSION holds, so a build with official Zig $ZIG_VERSION cannot reproduce that .comment section." ;;
+          esac
+          lld_note="$lld_note LLD version in the rebuilt linux-aarch64 file: $aarch64_lld_r."
+          # The sentence about the difference depends on what the comparison found.
+          # An honest rebuilt file names the LLD version of the pinned Zig.
+          if [[ "$aarch64_lld_r" == unknown ]]; then
+            lld_note="$lld_note WARNING: the LLD version of the rebuilt linux-aarch64 file could not be read. Do not use the linux-aarch64 verdict of this run as evidence."
+          elif [[ "$aarch64_lld_r" != "$ZIG_LLD_VERSION" ]]; then
+            lld_note="$lld_note WARNING: the rebuilt linux-aarch64 file does not name the LLD version of the pinned Zig, so the pinned Zig did not link it. Do not use the linux-aarch64 verdict of this run as evidence."
+          elif [[ "$aarch64_verdict" == IDENTICAL ]]; then
+            :
+          elif [[ "$aarch64_kind" == version-numbers ]]; then
+            lld_note="$lld_note The difference found for linux-aarch64 is limited to these version numbers."
+          else
+            lld_note="$lld_note The difference found for linux-aarch64 is NOT limited to these version numbers. The LLD version does not explain it."
+          fi
+          warn=""
+          if [[ "$WORKTREE_EQUAL" != yes ]]; then
+            warn="WARNING: a checked-out asset file differs from its git object. The verdicts are about the git objects, not about the files that an app build packs."
+          fi
+          image="${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          if [[ ! "$image" =~ ^[A-Za-z0-9.\ -]{1,60}$ ]]; then image="unknown"; fi
+
+          echo "manifest entries and asset paths: $shape_state; files under $ASSET_DIR in the commit: $ASSET_FILES (expected 3)"
+          echo "checked-out asset files equal the git objects: $WORKTREE_EQUAL"
+          echo "cargo configuration files in the commit: $CARGO_CONFIG"
+          echo "$lld_note"
+          if [[ -n "$warn" ]]; then echo "$warn"; fi
+          {
+            echo
+            if [[ -n "$warn" ]]; then echo "**$warn**"; echo; fi
+            echo "- Regions are the ELF header, the two header tables, each section, and the bytes outside of them."
+            echo "- Manifest entries and asset paths: $shape_state. Files under $ASSET_DIR in the commit: $ASSET_FILES (expected 3)."
+            echo "- Checked-out asset files equal the git objects: $WORKTREE_EQUAL."
+            echo "- Cargo configuration files in the commit: $CARGO_CONFIG."
+            echo "- $lld_note"
+            echo "- Runner image of this job: $image. The x86_64 result depends on the cc and ld of the build runner (build-env.txt in the build artifact)."
+            echo "- IDENTICAL means that the build defined by this commit produced these bytes on the build runner. It proves this only as far as the build is honest."
+            echo "- Limit: build code can copy the committed binary over its output. This workflow does not stop that. For linux-aarch64 the LLD line above shows such a copy while the committed file names another LLD version than the pinned Zig."
+            echo "- The verdict does not replace reading the source. The per-region files in the artifact are for a human reader."
+          } >> "$summary"
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the comparison details for the artifact
+        env:
+          MAX_DIFF_BYTES: "2097152"
+          MAX_CMP_LINES: "20000"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/helper-compare"
+
+          # Writes the comparison files for one target. Nothing here may fail the job.
+          compare_files() {
+            local committed="$1" rebuilt="$2" dir="$3"
+            local side file count
+            mkdir -p "$dir"
+            for side in committed rebuilt; do
+              if [[ "$side" == committed ]]; then file="$committed"; else file="$rebuilt"; fi
+              readelf -S -W "$file" > "$dir/readelf-S-$side.txt" 2>&1 || true
+              readelf -l -W "$file" > "$dir/readelf-l-$side.txt" 2>&1 || true
+              readelf -h -n -p .comment "$file" > "$dir/readelf-header-notes-comment-$side.txt" 2>&1 || true
+              { strings -a -n 4 "$file" | LC_ALL=C sort; } > "$dir/strings-$side.sorted.txt" 2>/dev/null || true
+              { nm "$file" 2>/dev/null | awk '{print $NF}' | LC_ALL=C sort; } > "$dir/symbols-$side.txt" || true
+            done
+
+            diff -u "$dir/strings-committed.sorted.txt" "$dir/strings-rebuilt.sorted.txt" \
+              > "$dir/strings.diff.full" || true
+            head -c "$MAX_DIFF_BYTES" "$dir/strings.diff.full" > "$dir/strings.diff" || true
+            rm -f "$dir/strings.diff.full"
+
+            diff -u "$dir/symbols-committed.txt" "$dir/symbols-rebuilt.txt" \
+              > "$dir/symbols.diff.full" || true
+            head -c "$MAX_DIFF_BYTES" "$dir/symbols.diff.full" > "$dir/symbols.diff" || true
+            rm -f "$dir/symbols.diff.full"
+
+            # cmp -l prints: offset (decimal, 1-based), byte in committed, byte in rebuilt (octal).
+            cmp -l "$committed" "$rebuilt" > "$dir/cmp-l.full" 2> "$dir/cmp-stderr.txt" || true
+            count="$(wc -l < "$dir/cmp-l.full")"
+            head -n "$MAX_CMP_LINES" "$dir/cmp-l.full" > "$dir/cmp-offsets.txt" || true
+            {
+              echo "size committed: $(stat -c %s "$committed")"
+              echo "size rebuilt:   $(stat -c %s "$rebuilt")"
+              echo "differing bytes in the common length (cmp -l): $count"
+              echo "cmp-offsets.txt lists at most the first $MAX_CMP_LINES of them"
+              echo "differing bytes per 4 KiB block (block start offset, count):"
+              awk '{ b = int(($1 - 1) / 4096) * 4096; n[b]++ }
+                   END { for (b in n) printf "%d %d\n", b, n[b] }' "$dir/cmp-l.full" | sort -n
+            } > "$dir/cmp-summary.txt" || true
+            rm -f "$dir/cmp-l.full"
+          }
+
+          # The files are third-party data. No tool output goes to the log, and
+          # workflow commands stay off while the tools read the files.
+          stop="$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop"
+          for id in linux-x86_64 linux-aarch64; do
+            committed="$out/committed/$id/herdr-caret-helper"
+            rebuilt="$out/rebuilt/$id/herdr-caret-helper"
+            if ! cmp -s "$committed" "$rebuilt"; then
+              compare_files "$committed" "$rebuilt" "$out/comparison/$id" || true
+            fi
+          done
+          echo "::$stop::"
+
+      # overwrite: an artifact of this name that anything else created in this
+      # run attempt is replaced by the one from this job.
+      - name: Upload committed binaries, rebuilt binaries and comparison files
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: herdr-helper-compare-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/helper-compare
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
