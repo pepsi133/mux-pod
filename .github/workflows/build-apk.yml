@@ -1,0 +1,343 @@
+# Reusable build: checks the inputs, builds the APK, then inspects it.
+#
+# This workflow has no secrets and no write permission. Upstream code and its
+# dependencies run in the "build" job, so that job and everything it produces
+# (the APK, its step outputs) count as untrusted. The "plan" and "inspect" jobs
+# run no upstream code. Callers must use only the outputs of this workflow,
+# which come from "plan" and "inspect".
+# The APK is signed with a throwaway key. fork-release.yml signs it again with
+# the release key in a separate job. test-build.yml only keeps it as an artifact.
+name: Build APK (reusable, no secrets)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build. Empty for a test build of a commit."
+        required: false
+        type: string
+        default: ""
+      commit:
+        description: "Full commit SHA that you reviewed"
+        required: true
+        type: string
+      allow_non_upstream:
+        description: "Allow a commit that is not on an upstream branch (a patch on a branch or tag of this fork)"
+        required: false
+        type: boolean
+        default: false
+      cert_pin:
+        description: "SHA-256 of the signing certificate that the updater pins (64 lowercase hex)"
+        required: true
+        type: string
+      artifact_name:
+        description: "Name of the artifact that holds the APK"
+        required: true
+        type: string
+      retention_days:
+        description: "Days to keep the artifact"
+        required: false
+        type: number
+        default: 1
+      require_tag:
+        description: "Fail if the tag is empty (set by the release workflow)"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      version_code:
+        description: "Android versionCode, computed from the tag before any upstream code runs"
+        value: ${{ jobs.plan.outputs.version_code }}
+      cert_pin:
+        description: "Certificate pin that went into the build"
+        value: ${{ jobs.plan.outputs.cert_pin }}
+      apk_sha256:
+        description: "SHA-256 of the throwaway-signed APK that passed the inspection"
+        value: ${{ jobs.inspect.outputs.apk_sha256 }}
+
+permissions: {}
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+  UPSTREAM_URL: https://github.com/moezakura/mux-pod.git
+  APP_ID: si.mox.mux_pod
+  # Reviewed SHA-256 of the official Flutter archive for each Flutter version
+  # that this fork builds with (flutter_linux_<version>-stable.tar.xz). A new
+  # upstream Flutter version needs a new reviewed line here.
+  FLUTTER_SHA256_3_44_9: a9120fa4a01048bdef438ddc3a2d4b7389662ea98a95db86eeaf10382bc4efcb
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Runs no upstream code. Its outputs are the expected identity of the APK.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      build_name: ${{ steps.ver.outputs.build_name }}
+      version_code: ${{ steps.ver.outputs.version_code }}
+      app_version: ${{ steps.ver.outputs.app_version }}
+      git_ref: ${{ steps.ver.outputs.git_ref }}
+      cert_pin: ${{ steps.ver.outputs.cert_pin }}
+    steps:
+      - name: Validate inputs and compute the version
+        id: ver
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          CERT_PIN: ${{ inputs.cert_pin }}
+          REQUIRE_TAG: ${{ inputs.require_tag }}
+        run: |
+          if [ "$REQUIRE_TAG" = "true" ] && [ -z "$TAG" ]; then
+            echo "::error::A release needs a tag"; exit 1
+          fi
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Commit must be a full SHA: 40 lowercase hex characters"; exit 1
+          fi
+          if [[ ! "$CERT_PIN" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::The certificate pin (repository variable UPDATE_CERT_SHA256) must be 64 lowercase hex characters"; exit 1
+          fi
+          short="${COMMIT:0:7}"
+          if [ -n "$TAG" ]; then
+            # No leading zeros, and the fork revision is 1 to 99, so that two
+            # tags never give the same versionCode.
+            if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-fork\.[1-9][0-9]?)?$ ]]; then
+              echo "::error::Tag must look like v1.2.3 or v1.2.3-fork.N (N from 1 to 99, no leading zeros)"; exit 1
+            fi
+            v="${TAG#v}"; base="${v%%-fork.*}"
+            fork=0; case "$v" in *-fork.*) fork="${v##*-fork.}";; esac
+            IFS=. read -r MA MI PA <<< "$base"
+            # Fork scheme, fixed: (upstream code) * 100 + fork revision. Never lower it.
+            code=$(( (MA*10000 + MI*100 + PA) * 100 + fork ))
+            if [ "$code" -lt 1 ]; then
+              echo "::error::versionCode must be at least 1 (v0.0.0 is not usable)"; exit 1
+            fi
+            app_version="$TAG"
+            git_ref="$TAG@$short"
+          else
+            # Test build: no release version. Without APP_VERSION the app treats
+            # the build as a local build (no automatic update check).
+            base="0.0.0"; code=1
+            app_version=""
+            git_ref="test@$short"
+          fi
+          {
+            echo "build_name=$base"
+            echo "version_code=$code"
+            echo "app_version=$app_version"
+            echo "git_ref=$git_ref"
+            echo "cert_pin=$CERT_PIN"
+          } >> "$GITHUB_OUTPUT"
+          echo "versionName $base versionCode $code commit $COMMIT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tag or the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || inputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that the checkout is the reviewed commit
+        env:
+          EXPECTED: ${{ inputs.commit }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "::error::The checkout is at $actual, not at the reviewed commit $EXPECTED"; exit 1
+          fi
+
+      - name: Check where the commit comes from
+        env:
+          ALLOW_NON_UPSTREAM: ${{ inputs.allow_non_upstream }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [ "$ALLOW_NON_UPSTREAM" != "true" ]; then
+            git fetch --no-tags --quiet "$UPSTREAM_URL" '+refs/heads/*:refs/remotes/upstream/*'
+            branches=$(git branch -r --list 'upstream/*' --contains "$commit")
+            if [ -z "$branches" ]; then
+              echo "::error::Commit $commit is not on any upstream branch"; exit 1
+            fi
+            echo "Commit $commit is on upstream branches:"
+            echo "$branches"
+          elif [ -n "$TAG" ]; then
+            # Only an admin can create a v* tag here. The tag is the gate.
+            echo "Allowed without an origin check: commit $commit is the target of tag $TAG of this fork."
+          else
+            # A commit SHA can come from any fork in the network. For a test
+            # build with the flag, the commit must be on a branch of this fork
+            # or on an upstream branch.
+            git fetch --no-tags --quiet "$UPSTREAM_URL" '+refs/heads/*:refs/remotes/upstream/*'
+            branches=$(git branch -r --list 'origin/*' --list 'upstream/*' --contains "$commit")
+            if [ -z "$branches" ]; then
+              echo "::error::Commit $commit is not on any branch of this fork or of upstream"; exit 1
+            fi
+            echo "Commit $commit is on these branches:"
+            echo "$branches"
+          fi
+
+      - name: Read the Flutter version
+        id: flutter
+        run: |
+          # .mise.toml is upstream text. Accept exactly one line of one exact form.
+          mapfile -t fvs < <(sed -n 's/^flutter *= *"\([0-9]\{1,2\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)\(-stable\)\{0,1\}" *$/\1/p' .mise.toml)
+          if [ "${#fvs[@]}" != 1 ] || [[ ! "${fvs[0]}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::.mise.toml must hold exactly one line flutter = \"X.Y.Z\" or \"X.Y.Z-stable\""; exit 1
+          fi
+          echo "version=${fvs[0]}" >> "$GITHUB_OUTPUT"
+          echo "Flutter ${fvs[0]}"
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # No third-party action: the official archive, checked against the hash
+      # in the official release list.
+      - name: Set up Flutter
+        env:
+          FV: ${{ steps.flutter.outputs.version }}
+        run: |
+          base=https://storage.googleapis.com/flutter_infra_release/releases
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/releases.json" "$base/releases_linux.json"
+          # shellcheck disable=SC2016
+          sel='[.releases[] | select(.version == $v and .channel == "stable" and ((.dart_sdk_arch // "x64") == "x64"))][0]'
+          archive=$(jq -r --arg v "$FV" "$sel | .archive // empty" "$RUNNER_TEMP/releases.json")
+          sha=$(jq -r --arg v "$FV" "$sel | .sha256 // empty" "$RUNNER_TEMP/releases.json")
+          if [[ ! "$archive" =~ ^stable/linux/flutter_linux_[0-9.]+-stable\.tar\.xz$ ]] || [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Flutter $FV is not a stable Linux release in the official release list"; exit 1
+          fi
+          # The hash in the release list comes from the same origin as the archive.
+          # It must also equal the reviewed hash in this workflow.
+          pin_var="FLUTTER_SHA256_${FV//./_}"
+          if [ "${!pin_var:-}" != "$sha" ]; then
+            echo "::error::Flutter $FV has no reviewed hash in this workflow, or the release list now gives another hash"; exit 1
+          fi
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/flutter.tar.xz" "$base/$archive"
+          echo "$sha  $RUNNER_TEMP/flutter.tar.xz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/flutter.tar.xz" -C "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/flutter.tar.xz"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+
+      - name: Throwaway keystore (real signing happens in the sign job)
+        run: |
+          keytool -genkeypair -keystore android/app/upload-keystore.jks -alias throwaway \
+            -keyalg RSA -keysize 2048 -validity 1 -dname "CN=throwaway" \
+            -storepass throwaway -keypass throwaway -noprompt
+
+      - name: Build APK
+        env:
+          KEY_ALIAS: throwaway
+          KEY_PASSWORD: throwaway
+          KEYSTORE_PASSWORD: throwaway
+          REPO: ${{ github.repository }}
+          CERT_PIN: ${{ inputs.cert_pin }}
+          BUILD_NAME: ${{ needs.plan.outputs.build_name }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+          APP_VERSION: ${{ needs.plan.outputs.app_version }}
+          GIT_REF: ${{ needs.plan.outputs.git_ref }}
+        run: |
+          defines=(
+            "--dart-define=GIT_REF=$GIT_REF"
+            "--dart-define=UPDATE_REPO=$REPO"
+            "--dart-define=UPDATE_CERT_SHA256=$CERT_PIN"
+          )
+          if [ -n "$APP_VERSION" ]; then
+            defines+=("--dart-define=APP_VERSION=$APP_VERSION")
+          fi
+          flutter pub get --enforce-lockfile
+          flutter build apk --release \
+            --build-name="$BUILD_NAME" \
+            --build-number="$VERSION_CODE" \
+            "${defines[@]}"
+          rm -f android/app/upload-keystore.jks
+
+      - name: Describe the APK
+        run: |
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          echo "build-tools: $bt"
+          mkdir -p dist
+          cp "$apk" dist/app-release.apk
+          {
+            echo "== sha256 (throwaway-signed APK)"; (cd dist && sha256sum app-release.apk)
+            echo "== badging"; "$bt/aapt2" dump badging dist/app-release.apk
+            echo "== permissions"; "$bt/aapt2" dump permissions dist/app-release.apk
+            echo "== manifest"; "$bt/aapt2" dump xmltree --file AndroidManifest.xml dist/app-release.apk
+            echo "== files"; unzip -l dist/app-release.apk
+          } > dist/apk-info.txt
+          head -n 12 dist/apk-info.txt
+
+      - name: Upload the throwaway-signed APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: dist/
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+  # Runs no upstream code. Checks that the APK is the app and the version that
+  # the plan expects, and records its hash for the caller.
+  inspect:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      apk_sha256: ${{ steps.id.outputs.apk_sha256 }}
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: in
+
+      - name: Check package name, versionCode and versionName
+        id: id
+        env:
+          BUILD_NAME: ${{ needs.plan.outputs.build_name }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+        run: |
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          echo "build-tools: $bt"
+          ns=http://schemas.android.com/apk/res/android
+          fail() { echo "::error::APK identity check failed: $1"; exit 1; }
+          # The APK is untrusted. Text that aapt2 prints must not act as a workflow command.
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          rc=0
+          "$bt/aapt2" dump xmltree --file AndroidManifest.xml in/app-release.apk > manifest.txt || rc=$?
+          echo "::$stop::"
+          [ "$rc" = 0 ] || fail "aapt2 could not read the manifest"
+          # Each identity attribute must appear on exactly one line of the whole dump, and
+          # that line must be the literal value on the <manifest> element (4 spaces deep).
+          # A reference (=@0x7f...), a second or renamed attribute, a quote trick,
+          # versionCodeMajor (0x01010576), a split or a shared user ID fail the check.
+          one() { # grep pattern, expected whole line
+            [ "$(grep -c -- "$1" manifest.txt)" = 1 ] || fail "not exactly one line with $1"
+            grep -Fxq -- "$2" manifest.txt || fail "no line: $2"
+          }
+          vc="    A: $ns:versionCode(0x0101021b)=$VERSION_CODE"
+          vn="    A: $ns:versionName(0x0101021c)=\"$BUILD_NAME\" (Raw: \"$BUILD_NAME\")"
+          one 'versionCode'    "$vc"
+          one '(0x0101021b)'   "$vc"
+          one 'versionName'    "$vn"
+          one '(0x0101021c)'   "$vn"
+          one '^ *A: package=' "    A: package=\"$APP_ID\" (Raw: \"$APP_ID\")"
+          if grep -Eq '\(0x01010576\)|^ *A: split=|sharedUserId|\(0x0101000b\)' manifest.txt; then
+            fail "versionCodeMajor, split or sharedUserId is present"
+          fi
+          echo "APK identity matches: $APP_ID versionCode $VERSION_CODE versionName $BUILD_NAME"
+          echo "apk_sha256=$(sha256sum in/app-release.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,41 @@
+# Builds a commit to prove that the build works. No signing key, no release.
+#
+# The jobs have no secrets. The APK is signed with a throwaway key and kept as an
+# artifact for 1 day. Do not install it for daily use: no later build can update it.
+# Use this workflow before you make a v* tag, because a v* tag cannot be moved
+# or deleted.
+name: Test build (no signing key, no release)
+run-name: "Test build of ${{ inputs.commit }}${{ inputs.allow_non_upstream && ' (allow_non_upstream)' || '' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Full commit SHA to build (40 hex characters)"
+        required: true
+        type: string
+      allow_non_upstream:
+        description: "Also allow a commit that is on a branch of this fork and not on an upstream branch (own patch)"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: test-build-${{ inputs.commit }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-apk.yml
+    with:
+      commit: ${{ inputs.commit }}
+      allow_non_upstream: ${{ inputs.allow_non_upstream }}
+      # Placeholder pin. No certificate has this hash, so the updater of a test
+      # build accepts no APK.
+      cert_pin: "0000000000000000000000000000000000000000000000000000000000000000"
+      artifact_name: apk-test-${{ inputs.commit }}

@@ -2,13 +2,16 @@
 #
 # Gates:
 #   1. Only a repository admin can create a v* tag (tag ruleset).
-#   2. The tag must point to a commit that exists in upstream moezakura/mux-pod
+#   2. The tag must point to the full commit SHA given as "commit".
+#   3. The commit must exist in upstream moezakura/mux-pod
 #      (unless allow_non_upstream is set for a deliberate fork patch).
-#   3. The signing job uses the "release" environment, which needs manual approval.
+#   4. The signing job uses the "release" environment, which needs manual approval.
 #
-# The build job has no secrets: upstream code and its dependencies never see the
-# signing key. The sign job re-signs the APK with apksigner and checks the signer.
+# The build (build-apk.yml, shared with test-build.yml) has no secrets:
+# upstream code and its dependencies never see the signing key. The sign job
+# takes only the inspected APK, re-signs it with apksigner and checks the signer.
 name: Build release from reviewed tag
+run-name: "Release ${{ inputs.tag }} at ${{ inputs.commit }}${{ inputs.allow_non_upstream && ' (own patch, not upstream)' || '' }}"
 
 on:
   workflow_dispatch:
@@ -33,140 +36,50 @@ concurrency:
   group: release
   cancel-in-progress: false
 
-env:
-  GIT_TERMINAL_PROMPT: "0"
-  UPSTREAM_URL: https://github.com/moezakura/mux-pod.git
-
 jobs:
   build:
-    if: github.actor == github.repository_owner
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     permissions:
       contents: read
-    outputs:
-      version_name: ${{ steps.ver.outputs.version_name }}
-      version_code: ${{ steps.ver.outputs.version_code }}
-      commit: ${{ steps.ver.outputs.commit }}
-      flutter_version: ${{ steps.ver.outputs.flutter_version }}
-      cert_pin: ${{ steps.pin.outputs.cert_pin }}
-    steps:
-      - name: Validate tag name
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}(-fork\.[0-9]{1,2})?$'; then
-            echo "::error::Tag must look like v1.2.3 or v1.2.3-fork.N"; exit 1
-          fi
-
-      - name: Check out the tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ inputs.tag }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check that the tag points to the reviewed commit
-        env:
-          EXPECTED: ${{ inputs.commit }}
-        run: |
-          actual=$(git rev-parse HEAD)
-          if [ "$actual" != "$EXPECTED" ]; then
-            echo "::error::Tag points to $actual, not to the reviewed commit $EXPECTED"; exit 1
-          fi
-
-      - name: Check that the commit exists in upstream
-        if: ${{ !inputs.allow_non_upstream }}
-        run: |
-          git fetch --no-tags --quiet "$UPSTREAM_URL" '+refs/heads/*:refs/remotes/upstream/*'
-          commit=$(git rev-parse HEAD)
-          if [ -z "$(git branch -r --contains "$commit" | grep '^ *upstream/')" ]; then
-            echo "::error::Commit $commit is not on any upstream branch"; exit 1
-          fi
-          echo "Commit $commit is on upstream branches."
-
-      - name: Compute version
-        id: ver
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          v="${TAG#v}"; base="${v%%-fork.*}"
-          fork=0; case "$v" in *-fork.*) fork="${v##*-fork.}";; esac
-          IFS=. read -r MA MI PA <<< "$base"
-          # Fork scheme, fixed: (upstream code) * 100 + fork revision. Never lower it.
-          code=$(( (10#$MA*10000 + 10#$MI*100 + 10#$PA) * 100 + 10#$fork ))
-          fv=$(sed -n 's/^flutter *= *"\([0-9.]*\).*"/\1/p' .mise.toml)
-          [ -n "$fv" ] || { echo "::error::No Flutter version in .mise.toml"; exit 1; }
-          { echo "version_name=$v"; echo "version_code=$code"; echo "commit=$(git rev-parse HEAD)"; echo "flutter_version=$fv"; } >> "$GITHUB_OUTPUT"
-          echo "version $v code $code commit $(git rev-parse HEAD) flutter $fv"
-
-      - name: Record the certificate pin baked into the build
-        id: pin
-        env:
-          CERT_PIN: ${{ vars.UPDATE_CERT_SHA256 }}
-        run: echo "cert_pin=$CERT_PIN" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
-        with:
-          channel: stable
-          flutter-version: ${{ steps.ver.outputs.flutter_version }}
-          cache: false
-
-      - name: Throwaway keystore (real signing happens in the sign job)
-        run: |
-          keytool -genkeypair -keystore android/app/upload-keystore.jks -alias throwaway \
-            -keyalg RSA -keysize 2048 -validity 1 -dname "CN=throwaway" \
-            -storepass throwaway -keypass throwaway -noprompt
-
-      - name: Build APK
-        env:
-          KEY_ALIAS: throwaway
-          KEY_PASSWORD: throwaway
-          KEYSTORE_PASSWORD: throwaway
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
-          CERT_PIN: ${{ vars.UPDATE_CERT_SHA256 }}
-          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
-          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
-        run: |
-          if ! printf '%s' "$CERT_PIN" | grep -Eq '^[0-9a-f]{64}$'; then
-            echo "::error::Repository variable UPDATE_CERT_SHA256 must be 64 lowercase hex characters"; exit 1
-          fi
-          flutter pub get --enforce-lockfile
-          flutter build apk --release \
-            --build-name="${VERSION_NAME%%-fork.*}" \
-            --build-number="$VERSION_CODE" \
-            --dart-define=APP_VERSION="$TAG" \
-            --dart-define=GIT_REF="$TAG@$(git rev-parse --short HEAD)" \
-            --dart-define=UPDATE_REPO="$REPO" \
-            --dart-define=UPDATE_CERT_SHA256="$CERT_PIN"
-          rm -f android/app/upload-keystore.jks
-
-      - name: Upload unsigned-for-release APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: apk-throwaway-signed
-          path: build/app/outputs/flutter-apk/app-release.apk
-          retention-days: 1
-          if-no-files-found: error
+    uses: ./.github/workflows/build-apk.yml
+    with:
+      tag: ${{ inputs.tag }}
+      commit: ${{ inputs.commit }}
+      allow_non_upstream: ${{ inputs.allow_non_upstream }}
+      require_tag: true
+      # Repository variable. The sign job compares the value that the build
+      # used with the environment variable RELEASE_CERT_SHA256.
+      cert_pin: ${{ vars.UPDATE_CERT_SHA256 }}
+      # The same name as in "Download APK" below.
+      artifact_name: apk-throwaway-signed
+      # The approval of the sign job must come within this time.
+      retention_days: 7
 
   sign-and-release:
     needs: build
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
+      - name: Stop if a release for this tag exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if out=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
+            echo "::error::A release or a draft for $TAG exists already. Releases are immutable. Use a new tag."; exit 1
+          elif [ "$out" != "release not found" ]; then
+            echo "::error::Could not check for an existing release"; exit 1
+          fi
+
       - name: Download APK
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -179,29 +92,51 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          # Inside the release environment, vars.* reads the environment variable,
-          # which overrides the repository variable of the same name.
-          CERT_PIN: ${{ vars.UPDATE_CERT_SHA256 }}
-          BAKED_PIN: ${{ needs.build.outputs.cert_pin }}
+          # Two variables with two names. The build got the repository variable
+          # UPDATE_CERT_SHA256, and BUILD_PIN is the value that it used.
+          # RELEASE_CERT_SHA256 belongs only in the release environment. A missing
+          # one is an empty string and fails the format check.
+          BUILD_PIN: ${{ needs.build.outputs.cert_pin }}
+          RELEASE_PIN: ${{ vars.RELEASE_CERT_SHA256 }}
+          EXPECTED_SHA: ${{ needs.build.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
-          if [ "$CERT_PIN" != "$BAKED_PIN" ]; then
-            echo "::error::The pin in the build ($BAKED_PIN) differs from the release environment pin"; exit 1
+          if [[ ! "$RELEASE_PIN" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Environment variable RELEASE_CERT_SHA256 must be 64 lowercase hex characters"; exit 1
           fi
-          if ! printf '%s' "$CERT_PIN" | grep -Eq '^[0-9a-f]{64}$'; then
-            echo "::error::Repository variable UPDATE_CERT_SHA256 must be 64 lowercase hex characters"; exit 1
+          if [[ ! "$BUILD_PIN" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::The build gave no certificate pin of 64 lowercase hex characters"; exit 1
           fi
+          if [ "$BUILD_PIN" != "$RELEASE_PIN" ]; then
+            echo "::error::The pin that the build used (UPDATE_CERT_SHA256) differs from the pin of the release environment (RELEASE_CERT_SHA256)"; exit 1
+          fi
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::The build gave no APK hash"; exit 1
+          fi
+          echo "$EXPECTED_SHA  in/app-release.apk" | sha256sum -c -
           ks="$RUNNER_TEMP/release.jks"
           trap 'rm -f "$ks"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$ks"
-          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          echo "build-tools: $bt"
           mkdir -p out
-          "$bt/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
-            --out out/app-release.apk in/app-release.apk
-          "$bt/apksigner" verify --verbose --print-certs out/app-release.apk | tee verify.txt
+          # The APK is untrusted. Text that apksigner prints must not act as a workflow command.
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          rc=0
+          {
+            "$bt/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+              --v4-signing-enabled false \
+              --out out/app-release.apk in/app-release.apk \
+            && "$bt/apksigner" verify --verbose --print-certs out/app-release.apk | tee verify.txt
+          } || rc=$?
+          echo "::$stop::"
+          if [ "$rc" != 0 ]; then
+            echo "::error::apksigner failed"; exit 1
+          fi
           mapfile -t digests < <(grep 'certificate SHA-256 digest' verify.txt | awk '{print tolower($NF)}' | sort -u)
-          if [ "${#digests[@]}" != "1" ] || [ "${digests[0]:-}" != "$CERT_PIN" ]; then
+          if [ "${#digests[@]}" != "1" ] || [ "${digests[0]:-}" != "$RELEASE_PIN" ]; then
             echo "::error::Signer check failed: ${#digests[@]} distinct signer(s): ${digests[*]:-none}"; exit 1
           fi
           (cd out && sha256sum app-release.apk > app-release.apk.sha256)
@@ -215,10 +150,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-          COMMIT: ${{ needs.build.outputs.commit }}
+          COMMIT: ${{ inputs.commit }}
           CODE: ${{ needs.build.outputs.version_code }}
+          PIN: ${{ vars.RELEASE_CERT_SHA256 }}
         run: |
+          set -euo pipefail
+          # gh saves the release as a draft, uploads the files, then publishes it.
           gh release create "$TAG" out/app-release.apk out/app-release.apk.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG (fork build)" \
-            --notes "Fork build of commit $COMMIT, versionCode $CODE. Signed with the fork release key. Provenance: gh attestation verify app-release.apk --repo $GITHUB_REPOSITORY"
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG (fork build)" \
+            --notes "Fork build of commit $COMMIT, versionCode $CODE. Signer certificate SHA-256: $PIN. The attestation proves that fork-release.yml in this repository signed this file (gh attestation verify app-release.apk --repo $GITHUB_REPOSITORY). The source commit is stated here and is not part of the attestation."
